@@ -38,12 +38,32 @@ const server = http.createServer((req, res) => {
   } else if (BASE_PATH && urlPath === BASE_PATH) {
     urlPath = '/';
   }
+  // Extension-less requests are SPA navigations/prefetches — GitHub Pages
+  // serves those through its custom 404 page when no static file matches.
+  const isHtmlRequest = !path.extname(urlPath);
   if (urlPath === '' || urlPath === '/') urlPath = '/index.html';
   if (!urlPath.includes('.') && !urlPath.endsWith('/')) urlPath += '/';
   if (urlPath.endsWith('/')) urlPath += 'index.html';
   const filePath = path.join(DIST, urlPath);
   fs.readFile(filePath, (err, data) => {
     if (err) {
+      // Emulate GitHub Pages: unknown HTML routes answer 404 with the
+      // 404.html SPA shell, and the client router renders the route from
+      // location — this is how SPA-only routes (e.g. the edition-diff
+      // view) resolve on the deployed site. Non-HTML requests (data,
+      // assets) keep the hard 404 so genuinely missing resources surface.
+      if (isHtmlRequest) {
+        fs.readFile(path.join(DIST, '404.html'), (err404, data404) => {
+          if (err404) {
+            res.writeHead(404);
+            res.end('Not found');
+            return;
+          }
+          res.writeHead(404, {'Content-Type': 'text/html'});
+          res.end(data404);
+        });
+        return;
+      }
       res.writeHead(404);
       res.end('Not found');
       return;
@@ -67,6 +87,12 @@ const samplePaths = [
   '/dataset/cie-2020/',
   '/dataset/cie-2020/concept/17-21-012/',
   '/dataset/cie-2020/concept/17-21-025/',
+  // Edition-diff SPA routes (concept-browser 0.7.144, #261 third slice):
+  // no static file in dist/ — resolved through the Pages 404.html SPA
+  // fallback + client router, exactly as on the deployed site. These are
+  // the URLs the dataset pages prefetch via the edition-series card.
+  '/dataset/cie-2020/diff/cie-2011/cie-2020/',
+  '/dataset/cie-2011/diff/cie-2011/cie-2020/',
   '/dataset/cie-2011/',
   '/dataset/cie-2011/concept/17-1/',
   '/dataset/cie-2011/concept/17-1014/',
@@ -119,10 +145,16 @@ async function run() {
     page.on('response', resp => {
       if (resp.status() >= 400) {
         const url = resp.url();
-        // Ignore expected-missing auto-synthesized routes (tracked upstream as
-        // concept-browser#174). We don't want to gate the deploy on known
-        // upstream bugs.
-        const knownMissing = ['/learn', '/data/', 'bibliography.json', 'designations', 'relationships', 'statuses'];
+        // Ignore expected-missing resources:
+        //   - auto-synthesized routes tracked upstream as
+        //     concept-browser#174 (/learn, /data/, bibliography.json, …)
+        //   - /diff/ = edition-diff SPA routes; they answer 404 from both
+        //     this server and Pages (404.html shell) by design, and render
+        //     client-side — the route itself is now also visited in
+        //     samplePaths above
+        // We don't want to gate the deploy on known upstream bugs or
+        // static-host fallback semantics.
+        const knownMissing = ['/learn', '/data/', 'bibliography.json', 'designations', 'relationships', 'statuses', '/diff/'];
         if (!knownMissing.some(p => url.includes(p))) {
           failedRequests.push(`${resp.status()} ${url}`);
         }
